@@ -85,14 +85,12 @@ use crate::platform::chip::ThreadIdProvider;
 use crate::utilities::cells::OptionalCell;
 use crate::utilities::single_thread_value::SingleThreadValue;
 use core::cell::Cell;
-use core::marker::Copy;
-use core::marker::PhantomData;
 
 /// This trait should be implemented by clients which need to receive
 /// [`DeferredCall`]s.
-// This trait is not intended to be used as a trait object; e.g. you should not
-// create a `&dyn DeferredCallClient`. The `Sized` supertrait prevents this.
-pub trait DeferredCallClient: Sized {
+// This implementation uses dynamic dispatch by creating a
+// `&dyn DeferredCallClient`.
+pub trait DeferredCallClient {
     /// Software interrupt function that is called when the deferred call is
     /// triggered.
     fn handle_deferred_call(&self);
@@ -100,43 +98,6 @@ pub trait DeferredCallClient: Sized {
     // This function should be implemented as
     // `self.deferred_call.register(&self);`.
     fn register(&'static self);
-}
-
-/// This struct serves as a lightweight alternative to the use of trait objects
-/// (e.g. `&dyn DeferredCall`). Using a trait object will include a 20 byte
-/// vtable per instance, but this alternative stores only the data and function
-/// pointers, 8 bytes per instance.
-#[derive(Copy, Clone)]
-struct DynDefCallRef<'a> {
-    data: *const (),
-    callback: fn(*const ()),
-    _lifetime: PhantomData<&'a ()>,
-}
-
-impl<'a> DynDefCallRef<'a> {
-    // SAFETY: We define the callback function as being a closure which casts
-    // the passed pointer to be the appropriate type (a pointer to `T`) and then
-    // calls `T::handle_deferred_call()`. In practice, the closure is optimized
-    // away by LLVM when the ABI of the closure and the underlying function are
-    // identical, making this zero-cost, but saving us from having to trust that
-    // `fn(*const ())` and `fn handle_deferred_call(&self)` will always have the
-    // same calling convention for any type.
-    fn new<T: DeferredCallClient>(x: &'a T) -> Self {
-        let data: *const () = core::ptr::from_ref(x).cast();
-        Self {
-            data,
-            callback: |p| unsafe { T::handle_deferred_call(&*p.cast()) },
-            _lifetime: PhantomData,
-        }
-    }
-}
-
-impl DynDefCallRef<'_> {
-    // More efficient to pass by `self` if we don't have to implement
-    // `DeferredCallClient` directly.
-    fn handle_deferred_call(self) {
-        (self.callback)(self.data)
-    }
 }
 
 /// Counter for the number of deferred calls that have been created, this is
@@ -158,7 +119,7 @@ static BITMASK: SingleThreadValue<Cell<u32>> = SingleThreadValue::new(Cell::new(
 /// An array that stores references to up to 32 `DeferredCall`s via the low-cost
 /// [`DynDefCallRef`].
 // This is a 256 byte array, but at least resides in `.bss`.
-static DEFCALLS: SingleThreadValue<[OptionalCell<DynDefCallRef<'static>>; 32]> =
+static DEFCALLS: SingleThreadValue<[OptionalCell<&'static dyn DeferredCallClient>; 32]> =
     SingleThreadValue::new([const { OptionalCell::empty() }; 32]);
 
 /// Initialize the static state used by deferred calls.
@@ -211,10 +172,11 @@ impl DeferredCall {
         }
     }
 
-    // To reduce monomorphization bloat, the non-generic portion of register is
-    // moved into this function without generic parameters.
-    #[inline(never)]
-    fn register_internal_non_generic(&self, handler: DynDefCallRef<'static>) {
+    /// This function registers the passed client with this deferred call, such
+    /// that calls to [`DeferredCall::set()`] will schedule a callback on the
+    /// [`handle_deferred_call()`](DeferredCallClient::handle_deferred_call)
+    /// method of the passed client.
+    pub fn register(&self, client: &'static dyn DeferredCallClient) {
         if let Some(defcalls) = DEFCALLS.get() {
             if self.idx >= defcalls.len() {
                 // This error will be caught by the scheduler at the beginning of
@@ -224,17 +186,8 @@ impl DeferredCall {
                 // function is monomorphized).
                 return;
             }
-            defcalls[self.idx].set(handler);
+            defcalls[self.idx].set(client);
         }
-    }
-
-    /// This function registers the passed client with this deferred call, such
-    /// that calls to [`DeferredCall::set()`] will schedule a callback on the
-    /// [`handle_deferred_call()`](DeferredCallClient::handle_deferred_call)
-    /// method of the passed client.
-    pub fn register<DC: DeferredCallClient>(&self, client: &'static DC) {
-        let handler = DynDefCallRef::new(client);
-        self.register_internal_non_generic(handler);
     }
 
     /// Schedule a deferred callback on the client associated with this deferred
